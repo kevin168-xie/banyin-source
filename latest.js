@@ -1,6 +1,6 @@
 /*!
  * @name 半音专属聚合音源
- * @version 1.1.0
+ * @version 1.1.1
  * @description 酷我 / 网易云完整音频取址：多上游回退 + 试听片段拦截；仅供个人学习研究使用
  * @author kevin
  * @homepage https://github.com/kevin168-xie/banyin-source
@@ -74,11 +74,16 @@ const UPSTREAM = {
 
 const isHttpUrl = (url) => typeof url === 'string' && /^https?:\/\//i.test(url.trim())
 
-/** 取歌曲 id：兼容 kw 的 rid/musicrid 与 wy 的 id */
-const songId = (musicInfo) => {
+/**
+ * 取歌曲 id：兼容 kw 的 rid/musicrid 与 wy 的 id。
+ * 酷我在旧播放列表/第三方搜索结果里常带 `MUSIC_` 前缀（如 MUSIC_1131986），
+ * 而上游接口只认纯数字 rid，这里统一剥掉，避免「请输入歌曲id」。
+ */
+const songId = (musicInfo, source) => {
   const info = musicInfo || {}
-  const mid = String(info.songmid ?? info.hash ?? info.rid ?? info.musicrid ?? info.id ?? '').trim()
+  let mid = String(info.songmid ?? info.hash ?? info.rid ?? info.musicrid ?? info.id ?? '').trim()
   if (!mid) throw new Error('缺少歌曲 id')
+  if (source === 'kw') mid = mid.replace(/^MUSIC_/i, '')
   return mid
 }
 
@@ -153,7 +158,7 @@ async function resolveUpstream(upstream, id) {
 async function getUrl(source, musicInfo) {
   const list = UPSTREAM[source]
   if (!list) throw new Error(`暂不支持平台 ${source}`)
-  const id = songId(musicInfo)
+  const id = songId(musicInfo, source)
   const failures = []
 
   for (const upstream of list) {
