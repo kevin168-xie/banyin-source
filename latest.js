@@ -1,81 +1,184 @@
 /*!
  * @name 半音专属聚合音源
- * @version 1.0.0
- * @description 酷我官方接口 + 网易云 GD 聚合，多级回退；仅供个人学习研究使用
+ * @version 1.1.0
+ * @description 酷我 / 网易云完整音频取址：多上游回退 + 试听片段拦截；仅供个人学习研究使用
  * @author kevin
  * @homepage https://github.com/kevin168-xie/banyin-source
  */
 const { EVENT_NAMES, request, on, send } = globalThis.lx
 
-/* ---------------------------------------------------------------- 上游配置
- * kw：酷我官方 convert_url 免登录接口（128k mp3），实测稳定、无鉴权
- * wy：GD Studio 公开聚合（br=128/192/320/740/999，999 为无损），失败再降档重试
+/* ------------------------------------------------------------------- 设计说明
+ * 「只能播几秒」的根因：部分免登录接口只返回 15~30 秒的试听片段（约 180KB / 480KB），
+ * 而播放器拿到 200 就当成功，播到片段末尾自然断掉。
+ *
+ * 本版用两道防线解决：
+ *   1. 上游池：每个平台配置多条真实可用的完整音频通道，前面失败自动落到后面。
+ *   2. 长度闸门：取到地址后先发 1 次 Range: bytes=0-1 探测，
+ *      从 Content-Range 里读「总字节数」；已知小于阈值 = 试听片段 → 直接丢弃换下一条。
+ *      探测只拉 2 字节，不会因为音频有 8MB 而变慢。
+ *
+ * 两种上游形态：
+ *   kind: 'json' —— 请求返回 JSON/文本，里面含直链，取出来播放
+ *   kind: 'raw'  —— 该地址本身就是音频（可能 302 到 CDN），直接交给播放器
  */
-const KW_URL = (rid, fmt) =>
-  `http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=${encodeURIComponent(rid)}&format=${fmt}&response=url`
-const GD_URL = (id, br) =>
-  `https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=${encodeURIComponent(id)}&br=${br}`
-const GD_BR = ['320', '192', '128', '999', '740']
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
 
-const httpGet = (url, timeout = 10000) =>
-  request(url, { method: 'GET', timeout, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } }).then(
-    (resp) => {
-      if (resp.statusCode >= 400) throw new Error(`上游返回 HTTP ${resp.statusCode}`)
-      return resp.body
+/** 低于这个字节数基本就是试听片段（完整歌曲最短也有 2~3MB） */
+const MIN_FULL_BYTES = 900 * 1024
+
+const UPSTREAM = {
+  kw: [
+    // 海棠 JSON：返回 car-*.kuwo.cn 的完整直链（实测 6m14s / 5.97MB，约 300ms）
+    {
+      name: 'kw-haitangw',
+      kind: 'json',
+      url: (id) => `https://musicapi.haitangw.net/music/kw.php?type=json&id=${encodeURIComponent(id)}&level=standard`
+    },
+    // 念念不忘 JSON：同源 kuwo 直链，第二保险
+    {
+      name: 'kw-nxinxz',
+      kind: 'json',
+      url: (id) => `http://music.nxinxz.com/kw.php?type=json&id=${encodeURIComponent(id)}&level=standard`
+    },
+    // 海棠直出：302 到 CDN，交给播放器跟随
+    {
+      name: 'kw-haitangw-raw',
+      kind: 'raw',
+      url: (id) => `https://musicapi.haitangw.net/music/kw.php?type=mp3&id=${encodeURIComponent(id)}&level=standard`
     }
-  )
+  ],
+  wy: [
+    // 七七叶 meting：约 950ms 返回，302 到 music.126.net 完整文件（实测 8.8MB / 9m10s）
+    {
+      name: 'wy-qijieya',
+      kind: 'raw',
+      url: (id) => `https://api.qijieya.cn/meting/?type=url&id=${encodeURIComponent(id)}&server=netease`
+    },
+    // GD Studio：慢（10~14s）但覆盖率高，作为兜底
+    {
+      name: 'wy-gd320',
+      kind: 'json',
+      url: (id) => `https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=${encodeURIComponent(id)}&br=320`
+    },
+    // 175 直出：偶发返回试听片段，靠长度闸门筛掉
+    {
+      name: 'wy-175',
+      kind: 'raw',
+      url: (id) => `http://175.27.166.236/wy1/wy.php?type=mp3&id=${encodeURIComponent(id)}&level=standard`
+    }
+  ]
+}
+
+/* ------------------------------------------------------------------- 基础工具 */
 
 const isHttpUrl = (url) => typeof url === 'string' && /^https?:\/\//i.test(url.trim())
 
-/* 各平台歌曲 id：兼容洛雪字段差异（kw 用 rid，wy 用数字 id） */
+/** 取歌曲 id：兼容 kw 的 rid/musicrid 与 wy 的 id */
 const songId = (musicInfo) => {
-  const mid = String(musicInfo.songmid ?? musicInfo.hash ?? musicInfo.id ?? '').trim()
+  const info = musicInfo || {}
+  const mid = String(info.songmid ?? info.hash ?? info.rid ?? info.musicrid ?? info.id ?? '').trim()
   if (!mid) throw new Error('缺少歌曲 id')
   return mid
 }
 
-/* ---------------------------------------------------------------- 取址实现 */
-
-async function kwGetUrl(musicInfo, quality) {
-  // 音质映射：酷我官方免登录接口只保证 mp3（128k）；
-  // flac/320k 也按 mp3 请求，拿不到高音质时回退由半音的音质回退链兜底
-  const fmt = 'mp3'
-  const rid = songId(musicInfo)
-  const body = await httpGet(KW_URL(rid, fmt))
-  const url = typeof body === 'string' ? body.trim() : ''
-  if (!isHttpUrl(url)) throw new Error('酷我接口未返回直链')
-  return url
+/** 从 JSON / 纯文本里挖直链（不同聚合站的字段位置五花八门，逐个兜底） */
+function pickUrl(body) {
+  const text = String(body == null ? '' : body).trim()
+  if (!text) return ''
+  if (isHttpUrl(text)) return text
+  try {
+    const data = JSON.parse(text)
+    const candidates = [
+      data.url,
+      data.data && data.data.url,
+      data.data && data.data[0] && data.data[0].url,
+      data.data && data.data.link,
+      data.data && data.data.musicUrl,
+      data.data && data.data.items && data.data.items[0] && data.data.items[0].url,
+      data.link,
+      data.musicUrl,
+      data.songurl,
+      data.data && data.data.songurl
+    ]
+    for (const item of candidates) if (isHttpUrl(item)) return item.trim()
+  } catch {
+    /* 不是 JSON，忽略 */
+  }
+  return ''
 }
 
-async function wyGetUrl(musicInfo, quality) {
+const httpGet = (url, timeout = 12000) =>
+  request(url, { method: 'GET', timeout, headers: { 'User-Agent': UA } }).then((resp) => {
+    if (resp.statusCode >= 400) throw new Error(`HTTP ${resp.statusCode}`)
+    return resp
+  })
+
+/**
+ * 长度闸门：只拉 2 字节，靠 Content-Range 拿到音频总长度。
+ * 302 会由沙箱自动跟随，因此对 'raw' 型上游同样有效。
+ * 返回 0 表示上游没给出长度（不拦，避免误杀可用地址）。
+ */
+async function audioTotalSize(url) {
+  try {
+    const resp = await request(url, {
+      method: 'GET',
+      timeout: 10000,
+      headers: { 'User-Agent': UA, Range: 'bytes=0-1' }
+    })
+    const headers = resp.headers || {}
+    const range = String(headers['content-range'] || headers['Content-Range'] || '')
+    const matched = range.match(/\/(\d+)\s*$/)
+    if (matched) return Number(matched[1])
+    const length = Number(headers['content-length'] || headers['Content-Length'] || 0)
+    return length > 0 ? length : 0
+  } catch {
+    return 0
+  }
+}
+
+/* ------------------------------------------------------------------- 取址主流程 */
+
+async function resolveUpstream(upstream, id) {
+  if (upstream.kind === 'raw') {
+    // 地址本身就是音频，不需要解析；但先确认它能出数据且够长
+    return upstream.url(id)
+  }
+  const resp = await httpGet(upstream.url(id), 13000)
+  const direct = pickUrl(resp.body)
+  if (!isHttpUrl(direct)) throw new Error('未解析出直链')
+  return direct
+}
+
+async function getUrl(source, musicInfo) {
+  const list = UPSTREAM[source]
+  if (!list) throw new Error(`暂不支持平台 ${source}`)
   const id = songId(musicInfo)
-  let lastError = ''
-  for (const br of GD_BR) {
+  const failures = []
+
+  for (const upstream of list) {
     try {
-      const body = await httpGet(GD_URL(id, br))
-      let data = body
-      if (typeof body === 'string') {
-        try { data = JSON.parse(body) } catch { throw new Error('GD 接口响应解析失败') }
+      const direct = await resolveUpstream(upstream, id)
+      const total = await audioTotalSize(direct)
+      // 只有「明确测到长度、且明显偏短」才判死；测不到长度就放行
+      if (total > 0 && total < MIN_FULL_BYTES) {
+        failures.push(`${upstream.name}: 仅 ${Math.round(total / 1024)}KB（试听片段）`)
+        continue
       }
-      const url = String((data && data.url) || '').trim()
-      if (!isHttpUrl(url)) { lastError = 'GD 接口未返回直链'; continue }
-      return url
+      return direct
     } catch (err) {
-      lastError = err && err.message ? err.message : String(err)
+      failures.push(`${upstream.name}: ${(err && err.message) || String(err)}`)
     }
   }
-  throw new Error(lastError || '网易云取址失败')
+
+  throw new Error(`全部上游失败 —— ${failures.join(' | ')}`)
 }
 
-/* ---------------------------------------------------------------- 能力声明与分发 */
-
-const HANDLERS = { kw: kwGetUrl, wy: wyGetUrl }
+/* --------------------------------------------------------------- 能力声明与分发 */
 
 on(EVENT_NAMES.request, async ({ action, source, info }) => {
   if (action !== 'musicUrl') throw new Error('暂不支持该操作')
-  const handler = HANDLERS[source]
-  if (!handler) throw new Error(`暂不支持平台 ${source}`)
-  return handler(info.musicInfo, info.type)
+  return getUrl(source, info && info.musicInfo)
 })
 
 send(EVENT_NAMES.inited, {
