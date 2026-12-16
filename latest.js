@@ -1,6 +1,6 @@
 /*!
  * @name 半音专属聚合音源
- * @version 1.1.1
+ * @version 1.1.2
  * @description 酷我 / 网易云完整音频取址：多上游回退 + 试听片段拦截；仅供个人学习研究使用
  * @author kevin
  * @homepage https://github.com/kevin168-xie/banyin-source
@@ -120,11 +120,13 @@ const httpGet = (url, timeout = 12000) =>
   })
 
 /**
- * 长度闸门：只拉 2 字节，靠 Content-Range 拿到音频总长度。
+ * 长度探针：只拉 2 字节，靠 Content-Range 拿到音频总长度。
  * 302 会由沙箱自动跟随，因此对 'raw' 型上游同样有效。
- * 返回 0 表示上游没给出长度（不拦，避免误杀可用地址）。
+ * 返回 { status, total, contentLength }：
+ *   total = 音频总字节数（0 表示上游没给出）
+ *   status/响应体为空的 200 说明这条通道其实没内容，需要换上游
  */
-async function audioTotalSize(url) {
+async function probeAudio(url) {
   try {
     const resp = await request(url, {
       method: 'GET',
@@ -134,11 +136,12 @@ async function audioTotalSize(url) {
     const headers = resp.headers || {}
     const range = String(headers['content-range'] || headers['Content-Range'] || '')
     const matched = range.match(/\/(\d+)\s*$/)
-    if (matched) return Number(matched[1])
-    const length = Number(headers['content-length'] || headers['Content-Length'] || 0)
-    return length > 0 ? length : 0
+    let total = matched ? Number(matched[1]) : 0
+    const contentLength = Number(headers['content-length'] || headers['Content-Length'] || 0)
+    if (!total && contentLength > 0) total = contentLength
+    return { status: Number(resp.statusCode) || 0, total, contentLength }
   } catch {
-    return 0
+    return { status: 0, total: 0, contentLength: 0 }
   }
 }
 
@@ -164,12 +167,22 @@ async function getUrl(source, musicInfo) {
   for (const upstream of list) {
     try {
       const direct = await resolveUpstream(upstream, id)
-      const total = await audioTotalSize(direct)
-      // 只有「明确测到长度、且明显偏短」才判死；测不到长度就放行
-      if (total > 0 && total < MIN_FULL_BYTES) {
-        failures.push(`${upstream.name}: 仅 ${Math.round(total / 1024)}KB（试听片段）`)
+      // 探测总长度（顺带完成一次 GET，等于给地址做可用性体检）
+      const probe = await probeAudio(direct)
+      const isRaw = upstream.kind === 'raw'
+      const hasBody = probe.contentLength > 0 || probe.status === 200 || probe.status === 206
+
+      // 明确测到偏短 → 试听片段
+      if (probe.total > 0 && probe.total < MIN_FULL_BYTES) {
+        failures.push(`${upstream.name}: 仅 ${Math.round(probe.total / 1024)}KB（试听片段）`)
         continue
       }
+      // raw 型地址本身就是音频：但凡探测不到长度或拿不到内容，说明这条路是空的（如空 body 的 200）
+      if (isRaw && (probe.total === 0 || !hasBody)) {
+        failures.push(`${upstream.name}: 探测不到音频长度（status=${probe.status}）`)
+        continue
+      }
+      // json 型直链允许测不到长度，避免误杀
       return direct
     } catch (err) {
       failures.push(`${upstream.name}: ${(err && err.message) || String(err)}`)
