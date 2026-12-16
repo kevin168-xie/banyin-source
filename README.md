@@ -4,8 +4,10 @@
 
 ## 订阅地址（导入到 音源 → 网络地址）
 
-- 国内代理（推荐）：`https://gh-proxy.org/https://raw.githubusercontent.com/kevin168-xie/banyin-source/main/latest.js`
-- CDN 镜像（备选）：`https://cdn.jsdelivr.net/gh/kevin168-xie/banyin-source@main/latest.js`
+当前版本 **v1.1.2**
+
+- 固定版本（推荐，不受缓存影响）：`https://cdn.jsdelivr.net/gh/kevin168-xie/banyin-source@v1.1.2/latest.js`
+- 跟随最新（可能有 CDN 缓存延迟）：`https://gh-proxy.org/https://raw.githubusercontent.com/kevin168-xie/banyin-source/main/latest.js`
 - 直连：`https://raw.githubusercontent.com/kevin168-xie/banyin-source/main/latest.js`
 
 ## 平台与上游
@@ -19,12 +21,20 @@
 
 旧版用的是酷我免登录取址接口 `antiserver.kuwo.cn/anti.s`，该接口对不同歌曲一律返回 **181521 字节**（128k 下约 11 秒）的试听占位片段。播放器收到 200 后正常起播，播到片段末尾自然中断。
 
-v1.1.0 的两道防线：
+## v1.1.x 的三道防线
 
 1. **换完整音频上游**：不再依赖免登录试听接口。
 2. **长度闸门**：取到地址后发一次 `Range: bytes=0-1`，从 `Content-Range` 读总字节数；小于 900KB 判定为试听片段，直接丢弃并换下一个上游。探测只下载 2 字节，不会拖慢播放。
+3. **空响应拦截**（v1.1.2）：上游返回 200 但响应体为空（如网易云无版权曲目）时同样判定失败并回退，避免把空地址交给播放器。
+
+## 兼容性
+
+- 酷我 id 自动剥离 `MUSIC_` 前缀（v1.1.1），旧歌单与第三方搜索结果均可正常取址。
+- 网易云无版权/受限曲目会在所有上游失败后明确报错，而不是返回空地址。
 
 ## 版本
 
 - v1.0.0（2026-12-16）首次发布：kw 官方接口 + wy GD 聚合，多档回退。
-- v1.1.0（2026-12-16）修复「只能播几秒」：更换完整音频上游池 + 长度闸门拦截试听片段。
+- v1.1.0（2026-12-16）修复「只能播几秒」：更换完整音频上游池 + 长度闸门。
+- v1.1.1（2026-12-16）兼容 `MUSIC_` 前缀的酷我歌曲 id。
+- v1.1.2（2026-12-16）空响应也视为失败并回退。
